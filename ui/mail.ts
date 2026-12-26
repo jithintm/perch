@@ -5,7 +5,7 @@ export interface Mail {
   id: number; thread: number; from: string; email: string; to: string[]; cc: string[];
   subject: string; preview: string; at: number;
   unread: boolean; flagged: boolean; important: boolean; files: string[]; folder: Folder;
-  label?: string; pinned?: boolean; snoozed?: number; invite?: Invite; reported?: boolean;
+  label?: string; pinned?: boolean; snoozed?: number; later?: boolean; invite?: Invite; reported?: boolean;
   other?: boolean; bcc?: string[]; importance?: "high" | "low"; receipt?: boolean; sendAt?: number; categories?: string[];
   /** Where an answer goes when the sender asks for somewhere else. */
   replyTo?: string[];

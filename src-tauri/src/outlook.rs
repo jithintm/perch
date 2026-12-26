@@ -197,6 +197,24 @@ fn test_allows(session: &Session, only: &str, path: &str, body: &serde_json::Val
     Ok(())
 }
 
+/// "offline": the request certainly never left, so trying again is safe. "lost": it may have arrived, and only what
+/// does no harm when repeated may be tried again. A send is never repeated after that.
+fn transport(method: &str, error: &ureq::Error) -> String {
+    use std::io::ErrorKind;
+    let never = match error {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(e) => e.kind() == ErrorKind::ConnectionRefused || e.to_string().contains("failed to lookup address"),
+        _ => false,
+    };
+    match error {
+        _ if never => "offline".to_string(),
+        // Reading changes nothing, so a failed read is simply not reached.
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) if method == "GET" => "offline".to_string(),
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) => "lost".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn request(session: &Session, method: &str, url: &Url, body: Option<&str>) -> Result<String, String> {
     request_as(session, method, url, body, None)
 }
@@ -222,7 +240,7 @@ fn request_as(session: &Session, method: &str, url: &Url, body: Option<&str>, ac
         // Bodies are sent even when empty: the server wants a length on every POST.
         .body(body.unwrap_or("").to_string())
         .map_err(|e| e.to_string())?;
-    let mut response = agent.run(request).map_err(|e| e.to_string())?;
+    let mut response = agent.run(request).map_err(|e| transport(method, &e))?;
     let status = response.status().as_u16();
     let text = response.body_mut().with_config().limit(48 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())?;
     // What was changed is noted by kind and status only.
@@ -330,6 +348,17 @@ pub async fn outlook_disconnect(caller: WebviewWindow, app: AppHandle, state: St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_request_that_never_left_is_called_offline() {
+        use std::io::{Error, ErrorKind};
+        let io = |k: ErrorKind| ureq::Error::Io(Error::from(k));
+        assert_eq!(super::transport("POST", &ureq::Error::HostNotFound), "offline");
+        assert_eq!(super::transport("POST", &io(ErrorKind::ConnectionRefused)), "offline");
+        assert_eq!(super::transport("POST", &io(ErrorKind::ConnectionReset)), "lost");
+        assert_eq!(super::transport("POST", &io(ErrorKind::NetworkUnreachable)), "lost");
+        assert_eq!(super::transport("GET", &io(ErrorKind::NetworkUnreachable)), "offline");
+    }
+
     #[test]
     fn a_rule_may_not_send_mail_anywhere() {
         let rule = |actions: serde_json::Value| serde_json::json!({ "Actions": actions });

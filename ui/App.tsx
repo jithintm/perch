@@ -8,9 +8,13 @@ import CommandPalette, { type CommandItem } from "@/components/arc/command-palet
 import SegmentedControl from "@/components/arc/segmented-control/segmented-control";
 import { Avatar } from "./Avatar";
 import { openLink } from "./Body";
+import { confirm } from "./confirm";
 import { Calendar, MiniMonth, startOfDay } from "./Calendar";
 import { Compose, tidy } from "./Compose";
 import * as server from "./account";
+import { codeIn, linkIn, mayHold, sameSite } from "./codes";
+import { hold, overlay, transient, type Pending } from "./outbox";
+import { feed, meant, still, type Swipe } from "./swipe";
 import { sift, type Follow } from "./follow";
 import { Invite as InviteView } from "./Invite";
 import { Menu, MenuButton, type Item } from "./Menu";
@@ -21,16 +25,16 @@ import { blank, fromMail, reply, signed, toMail, type Draft } from "./draft";
 import { CATEGORIES, editEvent, EventEditor, newEvent, toMeeting, type EventDraft } from "./EventEditor";
 import { events, time, type Owner } from "./Events";
 import { conversations, isOther, participants, type Choices } from "./focus";
-import { nameOf, PLAIN, START, VIRTUAL, type Tree } from "./folders";
+import { nameOf, PLAIN, START, VIRTUAL, type Tree, withView } from "./folders";
 import { ME, setMe, type Content, type Invite, type Mail } from "./mail";
 import { Message } from "./Message";
 import { MyDay, type Task } from "./MyDay";
-import { arrivals, dueMeetings } from "./alerts";
+import { arrivals, dueMeetings, upNext } from "./alerts";
 import { notify, onNoticeClick, type About } from "./notify";
 import { FromFilter, peopleIn } from "./people";
 import { clash, store, without, type Meeting } from "./repeat";
 import { matches, newRule, run, type Rule } from "./rules";
-import { external } from "./safe";
+import { external, warnings } from "./safe";
 import type { Ask } from "./search.worker";
 import { DEFAULTS, filled, type Settings as All } from "./settings";
 import { Settings, type SectionName } from "./Settings";
@@ -49,11 +53,14 @@ function useSaved<T>(key: string, start: T) {
 const dayOf = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 const when = (at: number) => (new Date(at).toDateString() === new Date().toDateString() ? time(at) : dayOf.format(at));
 const snoozedNow = (m: Mail, now: number) => !!m.snoozed && m.snoozed > now;
+/** Set aside to answer: it leaves the Inbox, and stays where it is anywhere else. */
+const parked = (m: Mail) => !!m.later && m.folder === "inbox";
 /** Which lists a mail shows in. */
 function inView(m: Mail, view: string, now: number) {
   if (view === "snoozed") return snoozedNow(m, now);
   if (view === "flagged") return m.flagged && m.folder !== "deleted" && m.folder !== "junk";
-  return m.folder === view && !snoozedNow(m, now);
+  if (view === "later") return !!m.later && m.folder !== "deleted" && m.folder !== "junk";
+  return m.folder === view && !snoozedNow(m, now) && !parked(m);
 }
 const tomorrow = (now: number) => new Date(now + DAY).setHours(8, 0, 0, 0);
 const categoryColor = (c: string) => `var(--tone-${{ Blue: "sky", Green: "green", Orange: "amber", Purple: "violet", Red: "rose", Yellow: "amber" }[c] ?? "teal"})`;
@@ -146,7 +153,12 @@ export default function App() {
   chosenPeople.current = notifyFrom;
   const mailNotices = useRef(settings.mail.notices);
   mailNotices.current = settings.mail.notices;
-  const drafts = useRef(new Map<number, Draft>()), sending = useRef(new Set<number>()), doomed = useRef<number | null>(null), asked = useRef("");
+  /** Changes waiting for a connection, by the server's names. */
+  const pending = useRef<Pending[]>([]);
+  const [waitingFor, setWaiting] = useState(0);
+  const flushing = useRef(false), online = useRef(false), holdSends = useRef(0), told_ = useRef(false);
+  const [hidden, setHidden] = useState<string[]>([]);
+  const drafts = useRef(new Map<number, Draft>()), sending = useRef(new Set<number>()), applyLater = useRef<(before: Mail[], after: Mail[], text: string, done?: () => void) => void>(() => {});
   const [height, setHeight] = useState(700);
   const list = useRef<HTMLDivElement>(null), box = useRef<HTMLInputElement>(null);
   const undos = useRef<(() => void)[]>([]);
@@ -171,7 +183,12 @@ export default function App() {
   const absorb = useCallback((got: Mail[], checked = false) => {
     // A draft with changes made here shows those, not the server's older copy, and keeps its send time.
     const shown = got.map((m) => { const d = drafts.current.get(m.id); return d ? toMail(d, "drafts", m.at)[0] : m; });
-    setMails((old) => server.merge(old ?? [], shown, checked, server.busy));
+    // What is waiting to be told to the server is not overwritten by what the server still has.
+    const laid = overlay(shown, pending.current, server.ids.remote);
+    // One that waits and is not among these stays as it is, rather than being taken for gone.
+    const here = new Set(laid.map((m) => m.id));
+    const busy = pending.current.length ? new Set([...server.busy, ...pending.current.map((p) => server.ids.of(p.rid)).filter((id) => !here.has(id))]) : server.busy;
+    setMails((old) => server.merge(old ?? [], laid, checked, busy));
     worker.current?.postMessage({ add: got.map((m) => ({ ...m, text: m.preview })) });
   }, []);
   /** The account's own folders, keeping wherever they have been put on this Mac. */
@@ -200,10 +217,24 @@ export default function App() {
       let fetched = 0, calendar = 0;
       let mine = "", since = 0;
       const told = new Set<string>();
+      /** The code and the link in a mail, if the whole of it can be read quickly. */
+      const offer = async (m: Mail): Promise<{ code?: string; link?: string }> => {
+        const whole = await Promise.race([server.body(m.id).catch(() => undefined), new Promise<undefined>((ok) => setTimeout(ok, 6000))]);
+        const code = codeIn(m.subject, whole?.text ?? m.preview);
+        // From a notice a link is opened unseen, so only one that goes to the sender's own site is offered there.
+        const found = whole?.html && !warnings(m).length ? linkIn(m.subject, whole.html) : undefined;
+        return { code, link: found && sameSite(found.host, m.email) ? found.url : undefined };
+      };
       const announce = (got: Mail[]) => {
         const fresh = arrivals(got, { since, told, mode: mailNotices.current, chosen: chosenPeople.current, me: mine });
-        if (fresh.length > 3) return void notify(`${fresh.length} new mails`, [...new Set(fresh.map((m) => m.from))].join(", "), { kind: "inbox", key: String(fresh[0].at) }).catch(() => {});
-        for (const m of fresh) void notify(m.from, m.preview, { kind: "mail", key: server.ids.remote(m.id) ?? String(m.id) }, m.subject).catch(() => {});
+        const about = (m: Mail) => ({ kind: "mail" as const, key: server.ids.remote(m.id) ?? String(m.id) });
+        const tell = (m: Mail) => void notify(m.from, m.preview, about(m), m.subject).catch(() => {});
+        // One that may hold a code or a sign-in link gets its own notice with a button, however many arrived with it.
+        const special = fresh.filter((m) => mayHold(m.subject, m.preview)).slice(0, 4);
+        for (const m of special) void offer(m).then((found) => notify(m.from, found.code ? `Code ${found.code}` : m.preview, { ...about(m), ...found }, m.subject)).catch(() => {});
+        const rest = fresh.filter((m) => !special.includes(m));
+        if (rest.length > 3) return void notify(`${rest.length} new mails`, [...new Set(rest.map((m) => m.from))].join(", "), { kind: "inbox", key: String(rest[0].at) }).catch(() => {});
+        rest.forEach(tell);
       };
       /** New mail now; the calendar, which changes less, every few minutes. */
       const check = () => {
@@ -211,22 +242,31 @@ export default function App() {
         fetched = Date.now();
         void server.newest().then((got) => {
           announce(got);
+          online.current = true;
           absorb(got, true); setStatus("Up to date");
+          void flush_.current();
         }, (e) => live && setStatus(e === "Sign in again" ? "Signed out. Reconnect in Settings › Account." : "Could not check for new mail"));
         if (Date.now() - calendar > 300_000) { calendar = Date.now(); void events(); }
       };
       /** Offline or signed out at launch is tried again, not given up on. */
       // The sign-in window is only brought up for someone looking at the app: never by a retry, or a start in the menu bar.
+      let starting = false;
       const start = async (again = false) => {
+        if (starting) return;
+        starting = true;
+        clearTimeout(retry);
         try {
           const quiet = again || (isTauri() && !(await getCurrentWindow().isVisible().catch(() => true)));
           await server.sync((a) => { mine = a; setMe(a); setAddress(a); }, (got) => { for (const m of got) if (m.folder === "inbox") since = Math.max(since, m.at); if (live) absorb(got); }, (own) => live && arrange(own),
             (folder, seen, all) => {
               const have = new Set(seen.map((m) => m.id)), oldest = Math.min(...seen.map((m) => m.at));
-              if (live && folder !== "drafts") setMails((old) => old && old.filter((m) => m.folder !== folder || have.has(m.id) || server.busy.has(m.id) || !(all || m.at > oldest)));
+              const waits = new Set(pending.current.map((p) => server.ids.of(p.rid)));
+              if (live && folder !== "drafts") setMails((old) => old && old.filter((m) => m.folder !== folder || have.has(m.id) || server.busy.has(m.id) || waits.has(m.id) || !(all || m.at > oldest)));
             }, (text) => live && setStatus(text), quiet);
           if (!live) return;
           setSynced(true);
+          online.current = true;
+          void flush_.current();
           calendar = fetched = Date.now();
           void events();
           server.prune();
@@ -237,6 +277,8 @@ export default function App() {
           if (!live) return;
           setStatus(`Not connected: ${String(error).slice(0, 100)}. Trying again shortly.`);
           retry = setTimeout(() => void start(true), 30_000);
+        } finally {
+          starting = false;
         }
       };
       // What was seen last time shows at once, and the server is asked at the same time.
@@ -246,7 +288,15 @@ export default function App() {
         if (!live) return;
         if (kept) {
           if (!fresh) { setMe(kept.address); setAddress(kept.address); setTheirs(kept.events); arrange(kept.folders); }
+          // Read before anything is laid over it: the server may have answered first.
+          pending.current = [...(kept.pending ?? []), ...pending.current.filter((p) => !kept.pending?.some((k) => k.rid === p.rid))];
+          setWaiting(pending.current.length);
           absorb(kept.mails.filter((m) => !all.current.some((x) => x.id === m.id)));
+          if (pending.current.length) setMails((old) => old && overlay(old, pending.current, server.ids.remote));
+          // What only this Mac knows, on a copy the server has already sent.
+          const local = new Map(kept.mails.filter((m) => m.pinned || m.snoozed || m.later).map((m) => [m.id, m]));
+          setMails((old) => old && old.map((m) => { const k = local.get(m.id); return k ? { ...m, pinned: k.pinned, snoozed: k.snoozed, later: k.later } : m; }));
+          void flush_.current();
           // Drafts and scheduled sends are only on this Mac, however late they are read.
           for (const d of kept.drafts ?? []) { drafts.current.set(d.id, d); const [m, c] = toMail(d, "drafts"); server.remember(c); absorb([m]); }
           const unsure = (kept.drafts ?? []).filter((d) => d.sending);
@@ -263,7 +313,9 @@ export default function App() {
       });
       const late = setTimeout(() => { fresh = true; }, 1500);
       void start();
-      stop = () => { clearTimeout(late); clearTimeout(retry); removeEventListener("focus", check); removeEventListener("online", check); };
+      const back = () => { if (live && !online.current) void start(true); };
+      addEventListener("online", back);
+      stop = () => { removeEventListener("online", back); clearTimeout(late); clearTimeout(retry); removeEventListener("focus", check); removeEventListener("online", check); };
     }
     return () => { live = false; clearInterval(poll); stop(); w.terminate(); };
   }, []);
@@ -292,12 +344,37 @@ export default function App() {
     watch.observe(el);
     return () => watch.disconnect();
   }, [mails === null, listGone]);
+  // Two fingers across a row. Listened for directly, so that the sideways scroll can be taken from the page.
+  const swipeAt = useRef<{ state: Swipe; row?: HTMLElement; timer?: ReturnType<typeof setTimeout> }>({ state: still() });
+  const swiped = useRef<(id: number, to: "archive" | "deleted") => void>(() => {});
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const held = swipeAt.current;
+    const rest = () => { held.row?.removeAttribute("data-swipe"); held.row?.style.removeProperty("--swipe"); held.row = undefined; };
+    const onWheel = (e: WheelEvent) => {
+      const fresh = performance.now() - held.state.last > 180;
+      held.state = feed(held.state, e.deltaX, e.deltaY, performance.now());
+      if (held.state.axis !== "x") return;
+      e.preventDefault();
+      if (fresh || !held.row) { rest(); held.row = (e.target as Element).closest<HTMLElement>(".slot-row") ?? undefined; }
+      const row = held.row;
+      if (!row) return;
+      row.style.setProperty("--swipe", `${held.state.offset}px`);
+      const to = meant(held.state);
+      row.dataset.swipe = to ?? (held.state.offset > 0 ? "right" : "left");
+      clearTimeout(held.timer);
+      held.timer = setTimeout(() => { const id = Number(row.dataset.id); rest(); held.state = still(); if (to) swiped.current(id, to); }, 180);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => { el.removeEventListener("wheel", onWheel); clearTimeout(held.timer); rest(); };
+  }, [mails === null, listGone, !!settingsAt]);
   const top = () => { setScroll(0); setPicked([]); if (list.current) list.current.scrollTop = 0; };
 
   const byId = useMemo(() => new Map((mails ?? []).map((m) => [m.id, m])), [mails]);
   const filtering = unreadOnly || filesOnly || !!sender || !!since;
   const rows = useMemo(() => {
-    let found = query.trim() && hits ? [...new Set([...hits, ...remoteHits])].flatMap((id) => byId.get(id) ?? []) : (mails ?? []).filter((m) => inView(m, view, now) || (m.id === open && m.folder === view));
+    let found = query.trim() && hits ? [...new Set([...hits, ...remoteHits])].flatMap((id) => byId.get(id) ?? []) : (mails ?? []).filter((m) => inView(m, view, now) || (m.id === open && m.folder === view && !parked(m) && !snoozedNow(m, now)));
     // The open mail stays while it is being read, even once it no longer counts as unread.
     if (unreadOnly) found = found.filter((m) => m.unread || m.id === open);
     if (filesOnly) found = found.filter((m) => m.files.length);
@@ -335,7 +412,8 @@ export default function App() {
     for (const m of mails ?? []) {
       if (m.folder === "drafts") out.drafts = (out.drafts ?? 0) + 1;
       else if (snoozedNow(m, now)) out.snoozed = (out.snoozed ?? 0) + 1;
-      else if (m.unread) out[m.folder] = (out[m.folder] ?? 0) + 1;
+      else if (m.later && m.folder !== "deleted" && m.folder !== "junk") out.later = (out.later ?? 0) + 1;
+      if (m.folder !== "drafts" && !snoozedNow(m, now) && m.unread && !parked(m)) out[m.folder] = (out[m.folder] ?? 0) + 1;
     }
     return out;
   }, [mails, now]);
@@ -347,6 +425,8 @@ export default function App() {
     return () => clearTimeout(t);
   }, [synced, readable, mails, theirs, folders, address]);
   const people = useMemo(() => peopleIn(mails ?? [], ME), [mails]);
+  const soon = upNext(agenda, now, hidden);
+  useEffect(() => { setTree((t) => withView(t, "later")); }, [tree.sections.length]);
   /** Everyone who has sent something, machines too: a filter should be able to find any of them. */
   const senders = useCallback(() => {
     const found = new Map<string, string>();
@@ -359,8 +439,38 @@ export default function App() {
   /** Writes what is held now, without waiting. Sending relies on this being done before the request leaves. */
   const saveNow = async () => {
     const n = now_.current;
-    if (LIVE && n.readable) await server.cache(n.address, all.current, n.theirs, n.folders, [...drafts.current.values()]);
+    if (LIVE && n.readable) await server.cache(n.address, all.current, n.theirs, n.folders, [...drafts.current.values()], pending.current);
   };
+  /** Keeps what could not be told to Outlook, on disk as well. */
+  const later_ = (list: Pending[]) => {
+    pending.current = list;
+    setWaiting(list.length);
+    void saveNow().catch(() => {});
+  };
+  /** Tells Outlook what has been waiting, one mail at a time, and stops where it can't be reached. */
+  const flush = async () => {
+    if (flushing.current || !online.current || !pending.current.length) return;
+    flushing.current = true;
+    try {
+      while (pending.current.length) {
+        const p = pending.current[0], id = server.ids.of(p.rid);
+        const blank_ = { id, at: p.at, thread: 0, from: "", email: "", to: [], cc: [], subject: "", preview: "", important: false, files: [] };
+        try {
+          if (p.drop) await server.destroy(id, false);
+          else await server.push({ ...blank_, ...p.from }, { ...blank_, ...p.to });
+        } catch (error) {
+          if (transient(error) || error === "401") break;
+          setToast({ text: `One change made offline could not be made: ${String(error).slice(0, 80)}`, stays: true });
+        }
+        // More may have been done to this mail while it was on its way.
+        const now_p = pending.current.find((x) => x.rid === p.rid);
+        const rest = pending.current.filter((x) => x.rid !== p.rid);
+        later_(now_p && now_p !== p ? [...rest, { ...now_p, rid: server.ids.remote(id) ?? p.rid, from: p.to }] : rest);
+      }
+    } finally { flushing.current = false; }
+  };
+  const flush_ = useRef(flush);
+  flush_.current = flush;
   /** The one way mail changes: screen, then disk or server, then search index. */
   const put = useCallback((changed: Mail[], written: Content[] = []) => {
     const before = new Map(all.current.map((m) => [m.id, m]));
@@ -378,7 +488,11 @@ export default function App() {
       const was = before.get(after.id);
       // Drafts are saved whole, by `keep`.
       if (!was || was.folder === "drafts" || after.folder === "drafts") continue;
+      const rid = server.ids.remote(after.id);
+      // Behind one that is already waiting, so that they arrive in the order they were made.
+      if (rid && (!navigator.onLine || pending.current.some((p) => p.rid === rid))) { later_(hold(pending.current, rid, was, after)); continue; }
       void server.push(was, after).catch((error) => {
+        if (rid && transient(error)) return later_(hold(pending.current, rid, was, after));
         setMails((old) => old!.map((m) => (m.id === was.id ? undone(m, after, was) : m)));
         setToast({ text: `Outlook did not accept that: ${String(error).slice(0, 80)}` });
       });
@@ -389,14 +503,14 @@ export default function App() {
     const to = new Map(made.map((m) => [m.id, m]));
     put(was.flatMap((w) => { const current_ = all.current.find((m) => m.id === w.id), after = to.get(w.id); return current_ && after ? [undone(current_, after, w)] : []; }));
   };
-  const erase = useCallback((id: number) => {
+  const eraseNow = useRef<(id: number) => void>(() => {});
+  const erase = useCallback((id: number, sure = false) => {
     const m = all.current.find((x) => x.id === id);
-    // On the server a second delete cannot be taken back, so it is asked for twice.
-    if (LIVE && m?.folder === "deleted" && doomed.current !== id) {
-      doomed.current = id;
-      setTimeout(() => { if (doomed.current === id) doomed.current = null; }, 5000);
-      return setToast({ text: "Delete again to remove it for good." });
+    if (!sure && (m?.folder === "deleted" || m?.folder === "drafts")) {
+      const draft = m.folder === "drafts";
+      return void confirm({ title: draft ? "Delete this draft?" : "Delete for good?", body: `“${m.subject || "(no subject)"}” cannot be brought back.`, action: "Delete", final: true }).then((yes) => { if (yes) eraseNow.current(id); });
     }
+    if (LIVE && !navigator.onLine && m?.folder !== "drafts") return setToast({ text: "Removing for good has to wait until you are online." });
     undos.current = [];
     setMails((old) => old!.filter((x) => x.id !== id));
     ask({ drop: [id] });
@@ -406,6 +520,7 @@ export default function App() {
     if (!server.ids.remote(id)) return;
     void server.destroy(id, m?.folder === "deleted" || m?.folder === "drafts").catch((error) => { if (m) { absorb([m]); setToast({ text: `Outlook did not delete that: ${String(error).slice(0, 80)}` }); } });
   }, [ask]);
+  eraseNow.current = (id) => erase(id, true);
   const change = (id: number, patch: Partial<Mail>) => { const m = all.current.find((x) => x.id === id); if (m) put([{ ...m, ...patch }]); };
 
   /** Saves a change with a way back, from the toast or with Z. */
@@ -414,17 +529,34 @@ export default function App() {
     undos.current.push(undo);
     setToast({ text, undo });
   };
-  const apply = (before: Mail[], after: Mail[], text: string) => {
+  const apply = (before: Mail[], after: Mail[], text: string, done?: () => void) => {
     if (!after.length) return setToast({ text: "Nothing to change." });
-    const many = `${text}:${after.length}`;
-    if (LIVE && after.length > 25 && asked.current !== many) {
-      asked.current = many;
-      setTimeout(() => { asked.current = ""; }, 6000);
-      return setToast({ text: `That changes ${after.length} mails in Outlook. Do it again to go ahead.` });
+    if (LIVE && after.length > 25) {
+      const [b, a] = [before[0], after[0]], n = `${after.length} mails`;
+      const [verb, title] = after.every((m, i) => m.folder !== before[i].folder)
+        ? a.folder === "deleted" ? ["Delete", `Delete ${n}?`] : a.folder === "archive" ? ["Archive", `Archive ${n}?`] : ["Move", `Move ${n} to ${nameOf(tree, a.folder)}?`]
+        : after.some((m, i) => m.unread !== before[i].unread) ? ["Mark", `Mark ${n} as ${a.unread ? "unread" : "read"}?`]
+        : after.some((m, i) => m.flagged !== before[i].flagged) ? a.flagged ? ["Flag", `Flag ${n}?`] : ["Unflag", `Remove the flag from ${n}?`]
+        : String(a.categories) !== String(b.categories) || after.some((m, i) => String(m.categories) !== String(before[i].categories)) ? ["Change", `Change the categories of ${n}?`]
+        : ["Change", `Change ${n}?`];
+      const senders = [...new Set(before.map((m) => m.from))];
+      const from = senders.length > 3 ? `${senders.slice(0, 3).join(", ")} and ${senders.length - 3} more` : senders.join(", ");
+      return void confirm({ title, body: `From ${from}. This changes them in Outlook; ⌘Z undoes it.`, action: `${verb} ${after.length}` })
+        .then((yes) => { if (yes) applyLater.current(before, after, text, done); });
     }
+    commit(before, after, text);
+    done?.();
+  };
+  const commit = (before: Mail[], after: Mail[], text: string) => {
     put(after);
     if (after.some((m) => m.id === open && m.folder !== byId.get(m.id)?.folder)) { const row = rowOf(open); setOpen((items[row + 1] ?? items[row - 1])?.mail.id ?? null); }
     undoable(text, () => { revert(before, after); setOpen(before[0].id); });
+  };
+  // What was answered yes to is laid over the mails as they are by then, not as they were when asked.
+  applyLater.current = (before, after, text, done) => {
+    const now = before.map((b) => all.current.find((x) => x.id === b.id) ?? b);
+    commit(now, now.map((m, i) => ({ ...m, ...Object.fromEntries(Object.entries(after[i]).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[i][k as keyof Mail]))), ...("later" in after[i] && !after[i].later ? { later: undefined } : {}) })), text);
+    done?.();
   };
   /** A row stands for its whole conversation; an unfolded line or a search hit only for itself. */
   const wholeOf = (mail: Mail) => {
@@ -432,8 +564,10 @@ export default function App() {
     return together.some((m) => m.id === mail.id) ? together : [mail];
   };
   const act = (mail: Mail, patch: Partial<Mail>, text: string) => { const before = wholeOf(mail); apply(before, before.map((m) => ({ ...m, ...patch })), text); };
-  const move = (mail: Mail, folder: string) => { if (mail.folder !== folder && mail.folder !== "drafts") act(mail, { folder, snoozed: undefined }, `Moved to ${nameOf(tree, folder)}`); };
+  const move = (mail: Mail, folder: string) => { if (mail.folder !== folder && mail.folder !== "drafts") act(mail, { folder, snoozed: undefined, later: undefined }, `Moved to ${nameOf(tree, folder)}`); };
+  swiped.current = (id, to) => { const m = byId.get(id); if (m && m.folder !== "deleted") move(m, to); };
   const snooze = (mail: Mail, until: number) => act(mail, { snoozed: until }, `Snoozed until ${when(until)} ${time(until)}`);
+  const replyLater = (mail: Mail) => act(mail, { later: !mail.later, snoozed: undefined }, mail.later ? "No longer waiting for a reply" : "Kept in Reply later");
   const report = (mail: Mail) => act(mail, { folder: "junk", reported: true }, LIVE ? "Moved to Junk. It was not forwarded to anyone." : reportTo ? `Moved to Junk. Would be reported to ${reportTo} once connected.` : "Moved to Junk. Set a report address to forward these.");
   const categorise = (mails: Mail[], category: string) => {
     const has = mails.every((m) => m.categories?.includes(category));
@@ -444,7 +578,11 @@ export default function App() {
   const bulkable = (x: (typeof items)[number]) => !x.child || x.mail.folder === view;
   const chosenIds = new Set(picked);
   const chosen = picked.length ? [...new Map(items.filter((x) => chosenIds.has(x.mail.id)).flatMap((x) => x.group.filter((m) => m.folder === x.mail.folder && m.folder !== "drafts")).map((m) => [m.id, m])).values()] : [];
-  const bulk = (patch: Partial<Mail>, text: string) => { apply(chosen, chosen.map((m) => ({ ...m, ...patch })), `${text}: ${chosen.length} mail${chosen.length === 1 ? "" : "s"}`); setPicked([]); };
+  const bulk = (patch: Partial<Mail>, text: string) => {
+    // A search reaches every folder: what is already where it would go is left out, of the count and the undo alike.
+    const some = patch.folder ? chosen.filter((m) => m.folder !== patch.folder) : chosen;
+    apply(some, some.map((m) => ({ ...m, ...patch, ...(patch.folder ? { later: undefined, snoozed: undefined } : {}) })), `${text}: ${some.length} mail${some.length === 1 ? "" : "s"}`, () => setPicked([]));
+  };
   const pickRow = (row: number, range: boolean) => {
     const id = items[row]?.mail.id;
     if (id === undefined) return;
@@ -548,6 +686,9 @@ export default function App() {
     const sendAt = d.sendAt ?? Date.now() + settings.mail.undoSeconds * 1000;
     keep({ ...d, sendAt, sending: false });
     void saveNow().catch(() => {});
+    const answered = d.source && d.source.how !== "forward" ? byId.get(d.source.id)?.thread : undefined;
+    const parked = answered === undefined ? [] : all.current.filter((x) => x.thread === answered && x.later);
+    if (parked.length) put(parked.map((x) => ({ ...x, later: false })));
     setDraft(null);
     const cancel = () => { if (sending.current.has(d.id)) return setToast({ text: "Too late: it is already on its way." }); keep({ ...d, sendAt: undefined }); void saveNow().catch(() => {}); setDraft({ ...d, sendAt: undefined }); setToast(null); };
     setToast({ text: d.sendAt ? `Scheduled for ${new Date(sendAt).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}. It goes when Perch is open.` : "Sending…", undo: cancel, stays: !d.sendAt });
@@ -555,8 +696,12 @@ export default function App() {
   useEffect(() => {
     const tick = setInterval(() => {
       const due = all.current.filter((m) => m.folder === "drafts" && m.sendAt && m.sendAt <= Date.now());
-      if (!due.length) return;
+      if (!due.length) { told_.current = false; return; }
       if (LIVE) {
+        // Not until there is a way through: a send that might have left is never repeated.
+        const waitSay = () => { if (!told_.current) { told_.current = true; setToast({ text: "Not sent yet. It goes as soon as Outlook can be reached." }); } };
+        if (!online.current || !navigator.onLine) return waitSay();
+        if (Date.now() < holdSends.current) return;
         for (const m of due) {
           const d = drafts.current.get(m.id);
           // Marked before anything is awaited: the next tick must not send it a second time.
@@ -564,7 +709,15 @@ export default function App() {
           sending.current.add(m.id);
           drafts.current.set(m.id, { ...d, sending: true });
           // Written down as on its way first, so that quitting now cannot send it a second time.
-          void Promise.race([saveNow().catch(() => {}), new Promise((ok) => setTimeout(ok, 2000))]).then(() => server.send(d)).then(async () => {
+          // It never left, so it stays queued with its time and is tried again.
+          const keepBack = () => {
+            drafts.current.set(m.id, { ...d, sending: false });
+            holdSends.current = Date.now() + 15_000;
+            void saveNow().catch(() => {});
+            waitSay();
+          };
+          // Whatever goes wrong while only asking whether Outlook is there, nothing has been sent.
+          void server.reachable().then(() => Promise.race([saveNow().catch(() => {}), new Promise((ok) => setTimeout(ok, 2000))]).then(() => server.send(d)).then(async () => {
             drafts.current.delete(m.id);
             // One that began as a draft in Outlook leaves that draft behind.
             if (server.ids.remote(m.id)) void server.destroy(m.id, true).catch(() => {});
@@ -574,10 +727,11 @@ export default function App() {
             // Outlook takes a moment to file the copy, so Sent is asked more than once.
             for (const wait of [1000, 5000, 15_000]) setTimeout(() => void server.sent().then(absorb, () => {}), wait);
           }, (error) => {
+            if (error === "offline") return keepBack();
             drafts.current.set(m.id, { ...d, sendAt: undefined });
             setMails((old) => old!.map((x) => (x.id === m.id ? { ...x, sendAt: undefined } : x)));
-            setToast({ text: `Not confirmed as sent: ${String(error).slice(0, 100)}. Check Sent before trying again.`, stays: true });
-          }).finally(() => sending.current.delete(m.id));
+            setToast({ text: `Not confirmed as sent: ${error === "lost" ? "the connection dropped" : String(error).slice(0, 100)}. Check Sent before trying again.`, stays: true });
+          }), keepBack).finally(() => sending.current.delete(m.id));
         }
         return;
       }
@@ -697,7 +851,11 @@ export default function App() {
       // The whole description is fetched first, so that saving cannot cut it down to its first lines.
       void server.eventNotes(e.id).then((notes) => { setTheirs((all) => all.map((x) => (x.id === e.id ? { ...x, notes } : x))); setEditing(editEvent({ ...e, notes }, theirs, series)); }, failed("Could not fetch that event"));
     },
-    drop: (e, series) => LIVE ? (asked.current !== e.id ? ((asked.current = e.id), setToast({ text: `Delete again to remove “${e.title}” from Outlook.` })) : void server.deleteEvent(e.id).then(refresh).catch(failed("Outlook did not delete the event"))) : changeEvents(without(own, series ? e.seriesId! : e.id), `Deleted “${e.title}”`),
+    drop: (e, series) => {
+      if (!LIVE) return changeEvents(without(own, series ? e.seriesId! : e.id), `Deleted “${e.title}”`);
+      void confirm({ title: series ? `Delete every “${e.title}”?` : `Delete “${e.title}”?`, body: series ? "The whole series is removed from your Outlook calendar." : "It is removed from your Outlook calendar.", action: series ? "Delete series" : "Delete", final: true })
+        .then((yes) => { if (yes) void server.deleteEvent(e.id).then(refresh).catch(failed("Outlook did not delete the event")); });
+    },
   };
   const fresh = (start?: number, end?: number, fill: Partial<EventDraft> = {}) => setEditing(newEvent(start, end, fill, settings.calendar.reminder, settings.calendar.minutes));
   const schedule = (m: Mail) => fresh(undefined, undefined, {
@@ -712,7 +870,8 @@ export default function App() {
       command("archive", "Archive", "This mail", () => move(current, "archive"), "E"), command("delete", "Delete", "This mail", () => move(current, "deleted"), "#"),
       command("flag", current.flagged ? "Remove flag" : "Flag", "This mail", () => change(current.id, { flagged: !current.flagged }), "S"),
       command("pin", current.pinned ? "Unpin" : "Pin to top", "This mail", () => change(current.id, { pinned: !current.pinned }), "P"),
-      command("snooze", "Snooze until tomorrow", "This mail", () => snooze(current, tomorrow(Date.now())), "H"),
+      command("later", current.later ? "Remove from Reply later" : "Reply later", "This mail", () => replyLater(current), "H"),
+      command("snooze", "Snooze until tomorrow", "This mail", () => snooze(current, tomorrow(Date.now())), "B"),
       ...(current.email === ME ? [command("again", "Send again", "This mail", () => sendAgain(current))] : []),
       command("meet", "Schedule meeting", "This mail", () => schedule(current)),
       command("rule", "Create rule from this mail", "This mail", () => ruleFrom(current)),
@@ -744,6 +903,7 @@ export default function App() {
       if (e.metaKey && e.key === "\\") { e.preventDefault(); setSide((v) => !v); return; }
       if (target === box.current && (e.key === "Enter" || e.key === "ArrowDown")) { e.preventDefault(); box.current!.blur(); select(0); return; }
       if (e.metaKey && e.key === "a" && !typing && view !== "calendar") { e.preventDefault(); setPicked(items.filter(bulkable).map((x) => x.mail.id)); return; }
+      if (e.metaKey && !e.shiftKey && e.key === "z" && !typing) { e.preventDefault(); undos.current.pop()?.(); return; }
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "c") { e.preventDefault(); compose(); }
       else if (e.key === "d") setMyDay(!myDay);
@@ -763,7 +923,8 @@ export default function App() {
       else if (e.key === "#") move(current, "deleted");
       else if (e.key === "!") report(current);
       else if (e.key === "s") change(current.id, { flagged: !current.flagged });
-      else if (e.key === "h") snooze(current, tomorrow(Date.now()));
+      else if (e.key === "h") replyLater(current);
+      else if (e.key === "b") snooze(current, tomorrow(Date.now()));
       else if (e.key === "u") change(current.id, { unread: !current.unread });
       else if (e.key === "r") { e.preventDefault(); write("reply"); }
       else if (e.key === "a") { e.preventDefault(); write("all"); }
@@ -804,6 +965,7 @@ export default function App() {
       { label: m.pinned ? "Unpin" : "Pin", run: () => change(m.id, { pinned: !m.pinned }) },
       { label: "Archive", run: () => move(m, "archive") },
       { label: "Move to", children: moveItems(m) },
+      { label: "Reply later", on: !!m.later, run: () => replyLater(m) },
       { label: "Snooze", children: snoozeItems(m) },
       { label: "Category", children: CATEGORIES.map((c) => ({ label: c, on: m.categories?.includes(c), run: () => categorise([m], c) })) },
       { label: "Original colours", line: true, on: original.includes(m.id), run: () => setOriginal((was) => (was.includes(m.id) ? was.filter((x) => x !== m.id) : [...was, m.id])) },
@@ -875,7 +1037,7 @@ export default function App() {
   // Writing takes the reading side of the mail view; elsewhere it takes the window.
   const inline = !!draft && !settingsAt && view !== "calendar";
   const writing = draft && <Compose key={draft.id} start={draft} people={people} signatures={settings.signatures} templates={settings.templates.map((t) => ({ ...t, html: tidy(t.html) }))} full={!inline || zoom}
-    expand={!settingsAt && view !== "calendar" ? () => setZoom((v) => !v) : undefined} save={keep} send={send} close={() => setDraft(null)} discard={(d) => { erase(d.id); setDraft(null); }} />;
+    expand={!settingsAt && view !== "calendar" ? () => setZoom((v) => !v) : undefined} save={keep} send={send} close={() => setDraft(null)} saved={(mails ?? []).some((m) => m.id === draft.id)} discard={(d) => { erase(d.id, true); setDraft(null); }} />;
   const rail = (label: string, i: typeof Flag02Icon, on: boolean, run: () => void) => <button title={label} aria-label={label} aria-current={on} onClick={run}>{icon(i, 18)}</button>;
 
   return (
@@ -908,6 +1070,11 @@ export default function App() {
                   <h2>{title}</h2><small>{counts[view] && !query ? `${counts[view]} unread` : ""}</small><span className="grow" data-tauri-drag-region />
                   <NewButton mail={compose} event={() => fresh()} />
                 </header>
+                {soon && <div className="next-up" role="status">
+                  <span><b>{soon.start > now ? `In ${Math.ceil((soon.start - now) / 60_000)} min` : "Now"}</b> · {soon.title}</span>
+                  {soon.join && <button className="chip primary" onClick={() => openLink(soon.join!)}>Join</button>}
+                  <button className="icon" aria-label="Hide" onClick={() => setHidden((h) => [...h, `${soon.id}:${soon.start}`])}>×</button>
+                </div>}
                 <div className="search">
                   <input ref={box} type="search" value={query} placeholder="Search mail  /" spellCheck={false} autoCorrect="off" onChange={(e) => { setQuery(e.target.value); top(); }} />
                 </div>
@@ -937,7 +1104,7 @@ export default function App() {
                 <div className={`list ${settings.mail.density}${picked.length ? " picking" : ""}`} ref={list} role="listbox" aria-label="Messages" onScroll={(e) => setScroll(Math.floor(e.currentTarget.scrollTop / ROW) * ROW)}>
                   <div style={{ height: items.length * ROW, position: "relative" }}>
                     {visible.map(({ mail: m, size, child, group }, i) => (
-                      <div key={m.id} className="slot-row" style={{ top: (first + i) * ROW, height: ROW }}>
+                      <div key={m.id} data-id={m.id} className="slot-row" style={{ top: (first + i) * ROW, height: ROW }}>
                         <button className={`row${group.some((x) => x.unread) ? " unread" : ""}${child ? " child" : ""}${chosenIds.has(m.id) ? " picked" : ""}`} role="option" aria-selected={m.id === open}
                           onDoubleClick={() => { if (m.folder !== "drafts") setWide(true); }}
                           onContextMenu={(e) => { e.preventDefault(); setMenu({ id: m.id, x: e.clientX, y: e.clientY }); }}
@@ -955,7 +1122,7 @@ export default function App() {
                   </div>
                   {!items.length && <p className="empty">{mails === null ? "Opening…" : filtering || query ? "Nothing matches." : "Nothing here."}</p>}
                 </div>
-                <footer className="count"><span>{status}</span><span>{items.length.toLocaleString()} {single ? "mails" : "threads"}</span></footer>
+                <footer className="count"><span>{waitingFor ? `${waitingFor} change${waitingFor === 1 ? "" : "s"} waiting to reach Outlook` : status}</span><span>{items.length.toLocaleString()} {single ? "mails" : "threads"}</span></footer>
               </section>}
               {inline ? writing : <article className="reader panel-island">
                 {current ? (

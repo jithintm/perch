@@ -2,7 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 /** What a system notification is about, so a click on it can be acted on. `join` adds a Join button. */
-export interface About { kind: "mail" | "inbox" | "meeting" | "follow"; key: string; join?: string }
+export interface About { kind: "mail" | "inbox" | "meeting" | "follow"; key: string; join?: string; code?: string; link?: string }
 
 /** A system notification. In a plain browser there is none, and the in-app notice stands alone. */
 export async function notify(title: string, body: string, about: About, subtitle = ""): Promise<void> {

@@ -1,3 +1,4 @@
+import { confirm } from "./confirm";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { DateField, Select } from "./controls";
 import { onOutlook, disconnect, LIVE, useOutlook } from "./account";
@@ -21,7 +22,7 @@ const ABOUT: Record<SectionName, string> = {
   Rules: "Sort mail by itself. Rules run in this order.", "Blocked and ignored": "Blocked senders go to Junk, including new mail once connected. Ignoring moves only the mail you have now.",
   Calendar: "Your week, and what a new event starts with.", "Automatic replies": "What people hear while you are away.", Shortcuts: "Every key.",
 };
-const KEYS: [string, string][] = [["J / K", "Next / previous"], ["Enter / Esc", "Expand / back"], ["X", "Select"], ["→ / ←", "Show or hide a conversation"], ["⌘A", "Select all shown"], ["/", "Search"], ["⌘K", "Commands"], ["C", "New mail"], ["R / A / F", "Reply / all / forward"], ["E", "Archive"], ["#", "Delete"], ["S", "Flag"], ["P", "Pin"], ["U", "Read / unread"], ["H", "Snooze"], ["!", "Report phishing"], ["Z", "Undo"], ["D", "My Day"], ["?", "This list"], ["⌘\\", "Sidebar"]];
+const KEYS: [string, string][] = [["J / K", "Next / previous"], ["Enter / Esc", "Expand / back"], ["X", "Select"], ["→ / ←", "Show or hide a conversation"], ["⌘A", "Select all shown"], ["/", "Search"], ["⌘K", "Commands"], ["C", "New mail"], ["R / A / F", "Reply / all / forward"], ["E", "Archive"], ["#", "Delete"], ["S", "Flag"], ["P", "Pin"], ["U", "Read / unread"], ["H", "Reply later"], ["B", "Snooze"], ["!", "Report phishing"], ["Z or ⌘Z", "Undo"], ["Two-finger swipe", "Right archives, left deletes"], ["D", "My Day"], ["?", "This list"], ["⌘\\", "Sidebar"]];
 
 export function Row({ title, about, children }: { title: string; about?: string; children: React.ReactNode }) {
   return <div className="setting"><span><b>{title}</b>{about && <small>{about}</small>}</span><span className="control">{children}</span></div>;
@@ -41,7 +42,7 @@ function Texts({ label, list, set }: { label: string; list: Signature[]; set: (l
         <div key={t.id} className="item">
           <div className="item-head">
             <button className="item-name" aria-expanded={open === t.id} onClick={() => setOpen(open === t.id ? null : t.id)}>{t.name}</button>
-            <button className="chip" onClick={() => set(list.filter((x) => x.id !== t.id))}>Delete</button>
+            <button className="chip" onClick={() => void confirm({ title: `Delete “${t.name}”?`, body: "It cannot be brought back.", action: "Delete", final: true }).then((yes) => { if (yes) set(list.filter((x) => x.id !== t.id)); })}>Delete</button>
           </div>
           {open === t.id && <>
             <input aria-label={`${label} name`} value={t.name} onChange={(e) => change(t.id, { name: e.target.value })} />
@@ -116,7 +117,6 @@ export function Settings({ account, status, reconnect, value: s, set, section, g
     addEventListener("focus", ask);
     return () => removeEventListener("focus", ask);
   }, []);
-  const [sure, setSure] = useState(false);
   const mail = (patch: Partial<All["mail"]>) => set({ ...s, mail: { ...s.mail, ...patch } });
   const cal = (patch: Partial<All["calendar"]>) => set({ ...s, calendar: { ...s.calendar, ...patch } });
   const auto = (patch: Partial<All["auto"]>) => set({ ...s, auto: { ...s.auto, ...patch } });
@@ -137,10 +137,10 @@ export function Settings({ account, status, reconnect, value: s, set, section, g
           <p className="lead">{ABOUT[section]}</p>
           {section === "Account" && <div className="card-group">
             <Row title={LIVE ? account || "Outlook" : "Sample mail"} about={LIVE ? status : "Nothing here is real. Connect to read your own Outlook mail."}>
-              {LIVE ? <><button className="chip" onClick={reconnect}>Reconnect</button><button className="chip" onClick={() => (sure ? void disconnect() : setSure(true))}>{sure ? "Disconnect? Drafts on this Mac are erased" : "Disconnect"}</button></>
+              {LIVE ? <><button className="chip" onClick={reconnect}>Reconnect</button><button className="chip" onClick={() => void confirm({ title: "Disconnect Outlook?", body: "Drafts, scheduled sends and anything waiting to reach Outlook on this Mac are erased.", action: "Disconnect", final: true }).then((yes) => { if (yes) void disconnect(); })}>Disconnect</button></>
                 : <button className="chip primary" disabled={!isTauri()} onClick={useOutlook}>Connect Outlook</button>}
             </Row>
-            <Row title="What connecting does" about="Opens Microsoft's own sign-in page in a separate window. What you do here is done in Outlook: reading marks as read, and archive, delete, flag, send and calendar changes are real. The list and calendar are kept on this Mac, encrypted with a key in your Keychain. Rules and blocked senders are given to Outlook and run there, even when Perch is closed. Pin, snooze, drafts and scheduled sends are only on this Mac and need Perch running."><span /></Row>
+            <Row title="What connecting does" about="Opens Microsoft's own sign-in page in a separate window. What you do here is done in Outlook: reading marks as read, and archive, delete, flag, send and calendar changes are real. The list and calendar are kept on this Mac, encrypted with a key in your Keychain. Rules and blocked senders are given to Outlook and run there, even when Perch is closed. Pin, snooze, Reply later, drafts and scheduled sends are only on this Mac, and scheduled mail needs Perch running. Offline, mail changes and sends wait and go when you are back; calendar changes and rules do not."><span /></Row>
           </div>}
           {section === "Appearance" && <Themes value={theming} set={setTheming} shown={shown} />}
           {section === "Mail" && <div className="card-group">
@@ -177,7 +177,7 @@ export function Settings({ account, status, reconnect, value: s, set, section, g
                   <button className="icon" aria-label="Move down" disabled={i === s.rules.length - 1} onClick={() => shift(i, 1)}>↓</button>
                   <button className="chip" onClick={() => runRules([{ ...r, on: true }])}>Run now</button>
                   {LIVE && !onOutlook(r.id) && <button className="chip" title="Only on this Mac" onClick={() => toOutlook(r.id)}>Send to Outlook</button>}
-                  <button className="chip" onClick={() => set({ ...s, rules: s.rules.filter((x) => x.id !== r.id) })}>Delete</button>
+                  <button className="chip" onClick={() => void confirm({ title: "Delete this rule?", body: "Mail it already moved stays where it is.", action: "Delete", final: true }).then((yes) => { if (yes) set({ ...s, rules: s.rules.filter((x) => x.id !== r.id) }); })}>Delete</button>
                 </div>
               ))}
               <button className="add-row" onClick={() => edit(newRule())}>+ Add rule</button>

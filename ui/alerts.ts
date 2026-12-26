@@ -20,6 +20,13 @@ export function arrivals(got: Mail[], watch: Watch): Mail[] {
   });
 }
 
+/** The meeting to show across the list: from ten minutes before it starts until ten minutes in. */
+export function upNext<E extends Timed & { answer?: string }>(events: E[], now: number, hidden: string[] = []): E | undefined {
+  return events
+    .filter((e) => !e.isAllDay && e.answer !== "declined" && e.start - 600_000 <= now && now < Math.min(e.end, e.start + 600_000) && !hidden.includes(`${e.id}:${e.start}`))
+    .sort((a, b) => a.start - b.start)[0];
+}
+
 export interface Due<E> { event: E; key: string; starting: boolean }
 interface Timed { id: string | number; start: number; end: number; reminder?: number; join?: string; isAllDay?: boolean }
 

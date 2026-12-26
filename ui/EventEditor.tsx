@@ -1,3 +1,4 @@
+import { confirm } from "./confirm";
 import { DateField, Select, TimeField } from "./controls";
 import { LIVE, meetingLink } from "./account";
 import { useEffect, useRef, useState } from "react";
@@ -76,8 +77,7 @@ export function EventEditor({ start, existing, agenda, people, save, close }: {
 }) {
   const [d, setD] = useState(start);
   const [optional, setOptional] = useState(!!start.optional);
-  const [leaving, setLeaving] = useState(false);
-  const put = (patch: Partial<EventDraft>) => { setD({ ...d, ...patch }); setLeaving(false); };
+  const put = (patch: Partial<EventDraft>) => setD({ ...d, ...patch });
   const title = useRef<HTMLInputElement>(null);
   useEffect(() => title.current?.focus(), []);
 
@@ -94,7 +94,10 @@ export function EventEditor({ start, existing, agenda, people, save, close }: {
   const missing = !d.title.trim() ? "Add a title to save." : !complete ? "Pick a date and time." : event.end <= event.start ? "It has to end after it starts." : bad.length ? `Not an address: ${bad.join(", ")}` : "";
   const trySave = () => { if (!missing) save(event, d.replaces); };
   // Work typed here is only thrown away on a second ask.
-  const leave = () => { if ((d === start && link === first) || leaving) close(); else setLeaving(true); };
+  const leave = () => {
+    if (d === start && link === first) return close();
+    void confirm({ title: "Discard changes?", body: "What you changed in this event is not saved.", action: "Discard", final: true }).then((yes) => { if (yes) close(); });
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -123,7 +126,7 @@ export function EventEditor({ start, existing, agenda, people, save, close }: {
           {tick("private", "Private")}
           <details className="drop"><summary>Response options</summary><div>{tick("responseRequested", "Request responses")}{!LIVE && <>{tick("allowForwarding", "Allow forwarding")}{tick("hideAttendees", "Hide guest list")}</>}</div></details>
           <span className="grow" />
-          <button type="button" className="chip" onClick={leave}>{leaving ? "Discard changes?" : "Cancel"}</button>
+          <button type="button" className="chip" onClick={leave}>Cancel</button>
         </div>
         <div className="event-cols">
           <div className="event-main">

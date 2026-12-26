@@ -1,3 +1,4 @@
+import { confirm } from "./confirm";
 import { LOOKS } from "./theme/looks";
 import { findLook, paletteOf, readLook, tokens, type Look, type Mode } from "./theme/theme";
 
@@ -52,7 +53,7 @@ export function Themes({ value, set, shown }: { value: Theming; set: (t: Theming
       <div className="modes">
         <button className="chip" onClick={() => void navigator.clipboard.writeText(JSON.stringify(look))}>Copy theme</button>
         <button className="chip" onClick={() => void navigator.clipboard.readText().then(paste)}>Paste theme</button>
-        {mine && <button className="chip" onClick={() => set({ ...value, look: LOOKS[0].id, own: value.own.filter((l) => l.id !== look.id) })}>Delete</button>}
+        {mine && <button className="chip" onClick={() => void confirm({ title: `Delete the theme “${look.name}”?`, body: "It cannot be brought back.", action: "Delete", final: true }).then((yes) => { if (yes) set({ ...value, look: LOOKS[0].id, own: value.own.filter((l) => l.id !== look.id) }); })}>Delete</button>}
       </div>
     </div>
   );

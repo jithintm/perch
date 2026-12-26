@@ -3,16 +3,16 @@ export interface Section extends Named { folders: string[]; closed?: boolean }
 export interface Tree { sections: Section[]; custom: Named[] }
 
 export const SYSTEM: Named[] = [
-  { id: "inbox", name: "Inbox" }, { id: "flagged", name: "Flagged" }, { id: "snoozed", name: "Snoozed" }, { id: "drafts", name: "Drafts" },
+  { id: "inbox", name: "Inbox" }, { id: "flagged", name: "Flagged" }, { id: "snoozed", name: "Snoozed" }, { id: "later", name: "Reply later" }, { id: "drafts", name: "Drafts" },
   { id: "sent", name: "Sent" }, { id: "archive", name: "Archive" }, { id: "junk", name: "Junk" }, { id: "deleted", name: "Deleted" },
 ];
 /** Views worked out from mail, not places mail can be moved to. */
-export const VIRTUAL = ["flagged", "snoozed", "drafts"];
+export const VIRTUAL = ["flagged", "snoozed", "later", "drafts"];
 
 export const START: Tree = {
   custom: [{ id: "releases", name: "Releases" }, { id: "finance", name: "Finance" }],
   sections: [
-    { id: "favorites", name: "Favorites", folders: ["inbox", "flagged"] },
+    { id: "favorites", name: "Favorites", folders: ["inbox", "flagged", "later"] },
     { id: "mail", name: "Mail", folders: ["snoozed", "drafts", "sent", "archive", "junk", "deleted"] },
     { id: "work", name: "Work", folders: ["releases", "finance"] },
   ],
@@ -20,6 +20,13 @@ export const START: Tree = {
 
 /** A connected account starts with the folders Outlook has for everyone, and none of the sample ones. */
 export const PLAIN: Tree = { custom: [], sections: START.sections.filter((s) => s.id !== "work") };
+
+/** A tree saved before a built-in view existed gets it, once, beside the flagged mail. */
+export function withView(tree: Tree, view: string): Tree {
+  if (!tree.sections.length || tree.sections.some((s) => s.folders.includes(view))) return tree;
+  const home = tree.sections.find((s) => s.folders.includes("flagged")) ?? tree.sections[0];
+  return place(tree, view, home.id);
+}
 
 export const nameOf = (tree: Tree, id: string) => [...SYSTEM, ...tree.custom].find((f) => f.id === id)?.name ?? id;
 const without = (sections: Section[], id: string) => sections.map((s) => ({ ...s, folders: s.folders.filter((f) => f !== id) }));

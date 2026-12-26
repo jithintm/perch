@@ -20,6 +20,26 @@ pub struct About {
     pub kind: String,
     pub key: String,
     pub join: Option<String>,
+    /// A sign-in code, put on the clipboard by the Copy code button.
+    #[serde(default)]
+    pub code: Option<String>,
+    /// A sign-in link, opened by the Open link button.
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+/// What a code may be made of, so that nothing else can be put on the clipboard from a notice.
+fn plain_code(code: &str) -> bool {
+    (4..=12).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn copy(text: &str) {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() else { return };
+    if let Some(mut pipe) = child.stdin.take() {
+        let _ = pipe.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -37,6 +57,14 @@ fn clicked(identifier: &str, action: &str) {
     let plain = action == unsafe { UNNotificationDefaultActionIdentifier }.to_string();
     if action == "join" {
         if let Some(link) = about.join.as_deref().filter(|l| web(l)) {
+            let _ = app.opener().open_url(link, None::<&str>);
+        }
+    } else if action == "copy" {
+        if let Some(code) = about.code.as_deref().filter(|c| plain_code(c)) {
+            copy(code);
+        }
+    } else if action == "link" {
+        if let Some(link) = about.link.as_deref().filter(|l| l.starts_with("https://")) {
             let _ = app.opener().open_url(link, None::<&str>);
         }
     } else if plain {
@@ -84,7 +112,15 @@ pub fn start(app: &AppHandle) {
     std::mem::forget(delegate);
     let join = UNNotificationAction::actionWithIdentifier_title_options(&NSString::from_str("join"), &NSString::from_str("Join"), UNNotificationActionOptions::Foreground);
     let meeting = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(&NSString::from_str("meeting"), &NSArray::from_retained_slice(&[join]), &NSArray::new(), UNNotificationCategoryOptions::empty());
-    centre.setNotificationCategories(&NSSet::from_retained_slice(&[meeting]));
+    // Copying needs no window brought forward; opening a link does.
+    let button = |id: &str, title: &str, options| UNNotificationAction::actionWithIdentifier_title_options(&NSString::from_str(id), &NSString::from_str(title), options);
+    let category = |id: &str, actions: &[Retained<UNNotificationAction>]| UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(&NSString::from_str(id), &NSArray::from_retained_slice(actions), &NSArray::new(), UNNotificationCategoryOptions::empty());
+    let copy = button("copy", "Copy code", UNNotificationActionOptions::empty());
+    let open = button("link", "Open link", UNNotificationActionOptions::Foreground);
+    let code = category("code", std::slice::from_ref(&copy));
+    let link = category("link", std::slice::from_ref(&open));
+    let both = category("codelink", &[copy, open]);
+    centre.setNotificationCategories(&NSSet::from_retained_slice(&[meeting, code, link, both]));
     let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
         // SAFETY: the framework passes a valid error or null.
         let why = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
@@ -111,8 +147,17 @@ pub fn notice_show(title: String, subtitle: String, body: String, about: About, 
     content.setSubtitle(&NSString::from_str(&subtitle));
     content.setBody(&NSString::from_str(&body));
     content.setSound(Some(&UNNotificationSound::defaultSound()));
-    if about.join.as_deref().is_some_and(web) {
-        content.setCategoryIdentifier(&NSString::from_str("meeting"));
+    let code = about.code.as_deref().is_some_and(plain_code);
+    let link = about.link.as_deref().is_some_and(|l| l.starts_with("https://"));
+    let category = match (about.join.as_deref().is_some_and(web), code, link) {
+        (true, ..) => Some("meeting"),
+        (_, true, true) => Some("codelink"),
+        (_, true, false) => Some("code"),
+        (_, false, true) => Some("link"),
+        _ => None,
+    };
+    if let Some(category) = category {
+        content.setCategoryIdentifier(&NSString::from_str(category));
     }
     let identifier = serde_json::to_string(&about).map_err(|e| e.to_string())?;
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&identifier), &content, None);
@@ -165,7 +210,8 @@ mod tests {
     fn only_web_links_are_opened_and_what_a_notice_is_about_survives_the_trip() {
         assert!(super::web("https://teams.microsoft.com/l/x"));
         assert!(!super::web("file:///etc/passwd") && !super::web("javascript:1"));
-        let about = super::About { kind: "meeting".into(), key: "a\"b".into(), join: None };
+        assert!(super::plain_code("482913") && !super::plain_code("rm -rf /") && !super::plain_code("123"));
+        let about = super::About { kind: "meeting".into(), key: "a\"b".into(), join: None, code: None, link: None };
         assert_eq!(serde_json::from_str::<super::About>(&serde_json::to_string(&about).unwrap()).unwrap(), about);
     }
 }

@@ -1,3 +1,4 @@
+import type { Pending } from "./outbox";
 import type { Predicates, Rule } from "./rules";
 /**
  * The real mailbox. The token never reaches this side: requests go through Rust, which makes only the changes it lists.
@@ -51,7 +52,7 @@ export function mapper() {
     // One that was on its way when the app closed is never sent again by itself.
     ...(d.sending ? { sendAt: undefined } : {}),
   });
-  return { mail, restore, keep, pack, unpack, adopt, bind, remote: (n: number) => remote.get(n), known: (rid: string) => mails.get(rid), conversation: (n: number) => conversation.get(n) };
+  return { mail, restore, keep, pack, unpack, adopt, bind, remote: (n: number) => remote.get(n), of: (rid: string) => id(rid), known: (rid: string) => mails.get(rid), conversation: (n: number) => conversation.get(n) };
 }
 export const ids = mapper();
 
@@ -145,7 +146,8 @@ export async function sync(who: (address: string) => void, got: (mails: Mail[]) 
   // Who this is helps with "You" and reply-all, but mail loads without it.
   void get<{ EmailAddress?: string }>("").then((me) => { if (me.EmailAddress) who(me.EmailAddress.toLowerCase()); }, () => {});
   const named_ = ownFolders().then((own) => { folders(own); return own; }, (error) => { missed.push(`your folders (${String(error).slice(0, 40)})`); return [] as OwnFolder[]; });
-  const [firstCount, own] = await Promise.all([first.catch(() => -1), named_]);
+  // With no way through at all this has not synced, and is tried again: counting it as done would leave the folders unknown.
+  const [firstCount, own] = await Promise.all([first.catch((error) => { if (error === "offline") throw error; return -1; }), named_]);
   const jobs = [...FOLDERS, ...own.map((f) => [at(f.id.slice(2)), f.id, 200] as const)];
   const one = async ([remote, folder, most]: (typeof jobs)[number]) => {
     try {
@@ -177,10 +179,10 @@ export function merge(old: Mail[], got: Mail[], checked = false, busy: Set<numbe
   const have = new Map(old.map((m) => [m.id, m]));
   const gone = checked && old.some((m) => !next.has(m.id) && !busy.has(m.id) && m.folder === "inbox" && m.at > oldest);
   // Pinned and snoozed are only known here, so the server's copy must not wipe them.
-  if (!gone && fresh.every((m) => { const was = have.get(m.id); return was && JSON.stringify({ ...m, pinned: was.pinned, snoozed: was.snoozed }) === JSON.stringify(was); })) return old;
+  if (!gone && fresh.every((m) => { const was = have.get(m.id); return was && JSON.stringify({ ...m, pinned: was.pinned, snoozed: was.snoozed, later: was.later }) === JSON.stringify(was); })) return old;
   return [
     ...old.filter((m) => !next.has(m.id) && (busy.has(m.id) || !(m.folder === "inbox" && m.at > oldest))),
-    ...fresh.map((m) => ({ ...m, pinned: have.get(m.id)?.pinned, snoozed: have.get(m.id)?.snoozed })),
+    ...fresh.map((m) => ({ ...m, pinned: have.get(m.id)?.pinned, snoozed: have.get(m.id)?.snoozed, later: have.get(m.id)?.later })),
   ].sort((a, b) => b.at - a.at);
 }
 
@@ -339,6 +341,8 @@ export const send = (d: Draft) => inTurn(d.id, async () => {
   else await write("POST", "/sendmail", { Message: message, SaveToSentItems: true });
   held.delete(d.id);
 });
+/** A cheap question asked before a send, so that one is not started with no way through. */
+export const reachable = () => call("outlook_get", { path: "/MailFolders/inbox?$select=Id" });
 export const sent = () => page("sentitems", "sent", 0);
 /** The newest of one folder, asked for when it is opened. */
 export async function refresh(folder: string): Promise<Mail[]> {
@@ -444,7 +448,7 @@ export async function updateEvent(before: Meeting, after: Meeting): Promise<{ id
 }
 export async function deleteEvent(id: string) { await write("DELETE", `/events/${at(id)}`); }
 /* The sealed cache. */
-export interface Cache { address: string; mails: Kept[]; events: Meeting[]; folders: OwnFolder[]; drafts?: (Draft & { blobs?: [string, string][] })[] }
+export interface Cache { address: string; mails: Kept[]; events: Meeting[]; folders: OwnFolder[]; drafts?: (Draft & { blobs?: [string, string][] })[]; pending?: Pending[] }
 /** Null when nothing has been kept yet. Throws when something was kept and can't be opened: it must not be overwritten. */
 export async function cached(): Promise<(Omit<Cache, "mails"> & { mails: Mail[] }) | null> {
   const text = await invoke<string | null>("cache_load");
@@ -453,8 +457,8 @@ export async function cached(): Promise<(Omit<Cache, "mails"> & { mails: Mail[] 
   for (const f of c.folders ?? []) { folderOf.set(f.id.slice(2), f.id); folderId.set(f.id, f.id.slice(2)); }
   return { ...c, mails: c.mails.map(ids.restore), drafts: (c.drafts ?? []).map(({ blobs, ...d }) => { const kept = ids.unpack(d); if (blobs?.length) held.set(kept.id, new Map(blobs)); return kept; }) };
 }
-export const cache = (address: string, mails: Mail[], events: Meeting[], folders: OwnFolder[], drafts: Draft[] = []) =>
-  invoke("cache_save", { data: JSON.stringify({ address, mails: mails.filter((m) => m.folder !== "drafts").flatMap(ids.keep), events, folders, drafts: drafts.map((d) => ({ ...ids.pack(d), blobs: filesOf(d.id) })) } satisfies Cache) });
+export const cache = (address: string, mails: Mail[], events: Meeting[], folders: OwnFolder[], drafts: Draft[] = [], pending: Pending[] = []) =>
+  invoke("cache_save", { data: JSON.stringify({ address, mails: mails.filter((m) => m.folder !== "drafts").flatMap(ids.keep), events, folders, drafts: drafts.map((d) => ({ ...ids.pack(d), blobs: filesOf(d.id) })), pending } satisfies Cache) });
 
 export async function disconnect() {
   await invoke("cache_clear").catch(() => {});

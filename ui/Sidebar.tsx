@@ -1,11 +1,12 @@
+import { confirm } from "./confirm";
 import { LIVE } from "./account";
-import { AlertCircleIcon, Archive02Icon, ArrowDown01Icon, ArrowRight01Icon, Clock01Icon, Delete02Icon, File01Icon, Flag02Icon, Folder01Icon, InboxIcon, MailSend01Icon, MoreHorizontalIcon, PlusSignIcon } from "@hugeicons/core-free-icons";
+import { AlertCircleIcon, Archive02Icon, ArrowDown01Icon, ArrowRight01Icon, Clock01Icon, Delete02Icon, File01Icon, Flag02Icon, Folder01Icon, MailReply01Icon, InboxIcon, MailSend01Icon, MoreHorizontalIcon, PlusSignIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useState } from "react";
 import { Menu, type Item } from "./Menu";
 import { addFolder, nameOf, place, removeFolder, removeSection, VIRTUAL, type Tree } from "./folders";
 
-const ICONS: Record<string, typeof InboxIcon> = { inbox: InboxIcon, flagged: Flag02Icon, snoozed: Clock01Icon, drafts: File01Icon, sent: MailSend01Icon, archive: Archive02Icon, junk: AlertCircleIcon, deleted: Delete02Icon };
+const ICONS: Record<string, typeof InboxIcon> = { inbox: InboxIcon, flagged: Flag02Icon, snoozed: Clock01Icon, later: MailReply01Icon, drafts: File01Icon, sent: MailSend01Icon, archive: Archive02Icon, junk: AlertCircleIcon, deleted: Delete02Icon };
 
 interface Props {
   account: string; note: string; openAccount: () => void;
@@ -49,7 +50,7 @@ export function Sidebar({ tree, setTree, counts, current, go, drop, emptyFolder,
     return [
       { label: "Open", run: () => go(id) },
       ...tree.sections.filter((x) => x.id !== from?.id).map((x, i) => ({ label: `Move to ${x.name}`, line: !i, run: () => setTree(place(tree, id, x.id)) })),
-      ...(custom(id) && !LIVE ? [{ label: "Rename folder", line: true, run: () => setNaming({ kind: "rename", id, folder: true }) }, { label: "Delete, mail goes to Archive", danger: true, run: () => { emptyFolder(id); setTree(removeFolder(tree, id)); } }] : []),
+      ...(custom(id) && !LIVE ? [{ label: "Rename folder", line: true, run: () => setNaming({ kind: "rename", id, folder: true }) }, { label: "Delete, mail goes to Archive", danger: true, run: () => void confirm({ title: `Delete the folder “${nameOf(tree, id)}”?`, body: "Its mail goes to Archive.", action: "Delete", final: true }).then((yes) => { if (yes) { emptyFolder(id); setTree(removeFolder(tree, id)); } }) }] : []),
     ];
   };
 
